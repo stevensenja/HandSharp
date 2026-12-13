@@ -1,0 +1,67 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Accept SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - name: Create signing key (first run only)
+        run: |
+          if [ ! -f signing/release.keystore ]; then
+            mkdir -p signing
+            keytool -genkeypair -keystore signing/release.keystore -storepass android123 -keypass android123 -alias release -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=App, O=Steve, C=ID"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add signing/release.keystore
+            git commit -m "Add signing key [skip ci]"
+            git push
+          fi
+      - name: Unzip project
+        run: |
+          ZIP=$(ls *.zip | head -n 1)
+          echo "APP_NAME=$(basename "$ZIP" .zip)" >> $GITHUB_ENV
+          mkdir -p build_src
+          unzip -o "$ZIP" -d build_src
+          DIR=$(dirname "$(find build_src -name settings.gradle.kts | head -n 1)")
+          echo "PROJECT_DIR=$DIR" >> $GITHUB_ENV
+      - name: Download AI models
+        run: |
+          A="$GITHUB_WORKSPACE/$PROJECT_DIR/app/src/main/assets"
+          mkdir -p "$A" /tmp/models
+          cd /tmp/models
+          curl -fL -o "$A/hand_landmarker.task" https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+          curl -fL -o fast.zip https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/real_esrgan_general_x4v3/releases/v0.68.0/real_esrgan_general_x4v3-tflite-float.zip
+          curl -fL -o max.zip https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/real_esrgan_x4plus/releases/v0.68.0/real_esrgan_x4plus-tflite-float.zip
+          unzip -o fast.zip -d fast
+          unzip -o max.zip -d max
+          cp "$(find fast -name '*.tflite' | head -n 1)" "$A/esrgan_fast.tflite"
+          cp "$(find max -name '*.tflite' | head -n 1)" "$A/esrgan_max.tflite"
+          ls -la "$A"
+      - name: Build signed APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/signing/release.keystore
+        run: |
+          gradle -p "$PROJECT_DIR" assembleRelease
+          cp "$PROJECT_DIR"/app/build/outputs/apk/release/*.apk "$APP_NAME.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-APK
+          path: ${{ env.APP_NAME }}.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ${{ env.APP_NAME }} build ${{ github.run_number }}
+          files: ${{ env.APP_NAME }}.apk
